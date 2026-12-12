@@ -1,0 +1,52 @@
+name: Auto release
+
+# Raising the version in manifest.json (and adding release-notes/vX.Y.Z.md) and pushing to main is all it takes:
+# when that version has no tag yet, the tests run and a GitHub release is created.
+on:
+  push:
+    branches: [main]
+    paths:
+      - custom_components/easee_smart/manifest.json
+      - release-notes/**
+      - .github/workflows/auto-release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the version
+        id: ver
+        run: |
+          V=$(python3 -c "import json;print(json.load(open('custom_components/easee_smart/manifest.json'))['version'])")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$V" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.ver.outputs.exists == 'false'
+        with:
+          python-version: "3.13"
+      - name: Tests
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          pip install pytest
+          python -m pytest -q tests
+      - name: Create the release
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          NOTES="release-notes/v${V}.md"
+          if [ -f "$NOTES" ]; then
+            gh release create "v${V}" --target "${GITHUB_SHA}" --title "v${V}" --notes-file "$NOTES"
+          else
+            gh release create "v${V}" --target "${GITHUB_SHA}" --title "v${V}" --generate-notes
+          fi
