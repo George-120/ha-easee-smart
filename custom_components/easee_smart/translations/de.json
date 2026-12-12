@@ -425,7 +425,8 @@
           "target_reached": "Ziel erreicht",
           "no_prices": "Lädt (keine Preise verfügbar)",
           "test_charge": "Testladung (Stecker prüfen)",
-          "test_failed": "Testladung fehlgeschlagen: Stecker prüfen"
+          "test_failed": "Testladung fehlgeschlagen: Stecker prüfen",
+          "car_stopped": "Auto stoppte unter dem Ziel: Prüfung"
         }
       },
       "target_current": {
@@ -553,6 +554,9 @@
       },
       "price_threshold": {
         "name": "Immer laden unter Preis"
+      },
+      "manual_hours": {
+        "name": "Ladestunden (fest, ignoriert das Auto)"
       }
     },
     "time": {

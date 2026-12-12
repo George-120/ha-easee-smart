@@ -263,6 +263,7 @@ SMART_TARGET_REACHED: Final = "target_reached"
 SMART_NO_PRICES: Final = "no_prices"
 SMART_TEST_CHARGE: Final = "test_charge"
 SMART_TEST_FAILED: Final = "test_failed"
+SMART_CAR_STOPPED: Final = "car_stopped"
 SMART_STATES: Final = [
     SMART_IDLE,
     SMART_NOT_CONNECTED,
@@ -276,6 +277,7 @@ SMART_STATES: Final = [
     SMART_NO_PRICES,
     SMART_TEST_CHARGE,
     SMART_TEST_FAILED,
+    SMART_CAR_STOPPED,
 ]
 
 SIGNAL_UPDATE: Final = "easee_smart_update_{}"
@@ -283,3 +285,10 @@ STORAGE_VERSION: Final = 1
 STORAGE_KEY: Final = "easee_smart.{}"
 MAX_STORED_SESSIONS: Final = 500
 
+
+# Is the car really full? Ask the car, do not guess from the charger.
+SOC_REFRESH_MIN_S: Final = 600  # ask the car for a fresh battery level at most every 10 minutes
+FULL_MARGIN_PCT: Final = 1  # at or above target minus this: the car is full
+VERIFY_MARGIN_PCT: Final = 2  # computed "done" while the car reports more than this below target: check the car
+NUDGE_MAX_TRIES: Final = 3
+NUDGE_WINDOW_S: Final = 2100  # at most NUDGE_MAX_TRIES wake attempts per 35 minutes, then tell the user

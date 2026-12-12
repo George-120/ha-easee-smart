@@ -425,7 +425,8 @@
           "target_reached": "Doel bereikt",
           "no_prices": "Laden (prijzen niet beschikbaar)",
           "test_charge": "Testladen (stekker controleren)",
-          "test_failed": "Testladen mislukt: controleer de stekker"
+          "test_failed": "Testladen mislukt: controleer de stekker",
+          "car_stopped": "Auto stopte onder het doel: controleren"
         }
       },
       "target_current": {
@@ -553,6 +554,9 @@
       },
       "price_threshold": {
         "name": "Altijd laden onder prijs"
+      },
+      "manual_hours": {
+        "name": "Laaduren (vast, negeert de auto)"
       }
     },
     "time": {

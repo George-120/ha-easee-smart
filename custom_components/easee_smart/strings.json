@@ -425,7 +425,8 @@
           "target_reached": "Target reached",
           "no_prices": "Charging (prices not available)",
           "test_charge": "Test charge (checking the plug)",
-          "test_failed": "Test charge failed: check the plug"
+          "test_failed": "Test charge failed: check the plug",
+          "car_stopped": "Car stopped below target: checking"
         }
       },
       "target_current": {
@@ -553,6 +554,9 @@
       },
       "price_threshold": {
         "name": "Always charge below price"
+      },
+      "manual_hours": {
+        "name": "Charge hours (fixed, ignores the car)"
       }
     },
     "time": {

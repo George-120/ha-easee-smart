@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -118,6 +119,26 @@ def _unit(hass: HomeAssistant, entry: er.RegistryEntry) -> str | None:
     return state.attributes.get("unit_of_measurement") if state else entry.unit_of_measurement
 
 
+def state_age_s(hass: HomeAssistant, entity_id: str | None, now: datetime | None = None) -> float | None:
+    """Seconds since the entity last reported (changed or not); None when unknown."""
+    state = hass.states.get(entity_id) if entity_id else None
+    if state is None:
+        return None
+    stamp = max(
+        (t for t in (getattr(state, "last_reported", None), getattr(state, "last_updated", None)) if isinstance(t, datetime)),
+        default=None,
+    )
+    if stamp is None:
+        return None
+    return max(0.0, ((now or datetime.now(UTC)) - stamp).total_seconds())
+
+
+def _recency(hass: HomeAssistant, entity_id: str) -> float:
+    """Sort key: the most recently updated entity first (unknown age last)."""
+    age = state_age_s(hass, entity_id)
+    return age if age is not None else float("inf")
+
+
 def _usable(hass: HomeAssistant, entity_id: str) -> bool:
     state = hass.states.get(entity_id)
     return state is not None and state.state not in ("unavailable",)
@@ -155,9 +176,15 @@ def detect_car_entities(hass: HomeAssistant, device_id: str) -> dict[str, Any]:
         and _usable(hass, e.entity_id)
     ]
     if socs:
+        # Some integrations expose two battery levels and one of them is only refreshed now and then:
+        # among equally named candidates the one that reported most recently wins.
         best = sorted(
             socs,
-            key=lambda e: (0 if re.search(r"ev_battery_level|state_of_charge|soc", e.entity_id) else 1, e.entity_id),
+            key=lambda e: (
+                0 if re.search(r"ev_battery_level|state_of_charge|soc", e.entity_id) else 1,
+                _recency(hass, e.entity_id),
+                e.entity_id,
+            ),
         )[0]
         out[F_SOC] = best.entity_id
 
@@ -244,3 +271,56 @@ def suggest_car_devices(hass: HomeAssistant, exclude: set[str] | None = None) ->
         if score >= 2:  # a battery alone is not enough (home batteries, phones …)
             found[e.device_id] = score
     return sorted(found, key=lambda d: -found[d])
+
+
+def _name_tokens(name: str) -> list[str]:
+    return [t for t in re.split(r"[^a-z0-9]+", name.lower()) if len(t) >= 3 and t not in ("auto", "car", "the", "van")]
+
+
+def find_car_soc(hass: HomeAssistant, car: dict[str, Any]) -> str | None:
+    """Find the battery level of a car that has none linked yet.
+
+    1. The car's own device, if one is linked (any brand).
+    2. Otherwise a battery-level sensor of a car-like device whose name contains the name of the car.
+    3. Otherwise the only car-like device in Home Assistant that is not linked to another car.
+    """
+    device_id = car.get(F_DEVICE)
+    if device_id:
+        return detect_car_entities(hass, device_id).get(F_SOC)
+    ent_reg = er.async_get(hass)
+    tokens = _name_tokens(str(car.get(F_NAME) or ""))
+    if tokens:
+        hits = []
+        for e in ent_reg.entities.values():
+            if e.domain != "sensor" or e.disabled_by or not _usable(hass, e.entity_id):
+                continue
+            text = f"{e.entity_id} {e.original_name or ''}".lower()
+            if (
+                any(t in text for t in tokens)
+                and (_dc(hass, e) == "battery" or _unit(hass, e) == "%")
+                and SOC_HINT.search(text)
+                and not SOC_EXCLUDE.search(e.entity_id)
+                and not NOT_A_CAR.search(e.entity_id)
+            ):
+                hits.append(e)
+        if hits:
+            return sorted(hits, key=lambda e: (_recency(hass, e.entity_id), e.entity_id))[0].entity_id
+    suggested = suggest_car_devices(hass)
+    if len(suggested) == 1:
+        return detect_car_entities(hass, suggested[0]).get(F_SOC)
+    return None
+
+
+def fill_missing_car_entities(hass: HomeAssistant, car: dict[str, Any]) -> dict[str, Any]:
+    """The car as configured, with every empty entity field filled in from what can be detected."""
+    filled = dict(car)
+    if car.get(F_DEVICE):
+        found = detect_car_entities(hass, car[F_DEVICE])
+        for key in (*ENTITY_FIELDS, F_IMAGE, F_CAPACITY):
+            if not filled.get(key) and found.get(key):
+                filled[key] = found[key]
+    if not filled.get(F_SOC):
+        soc = find_car_soc(hass, filled)
+        if soc:
+            filled[F_SOC] = soc
+    return filled

@@ -138,6 +138,7 @@ Nog een keer aanmaken werkt alleen het dashboard bij dat deze integratie zelf he
 | `number … altijd laden onder prijs` | Laad altijd als de prijs hieronder ligt (bijv. negatieve prijzen) |
 | `switch … boost` | Nu laden op vol vermogen |
 | `switch … manual_kwh` | Vast aantal kWh laden in plaats van tot een accupercentage (alleen met een auto) |
+| `number … manual_hours` | Vaste laaduren in de goedkoopste kwartieren, zonder naar de accu van de auto te kijken (0 = uit) |
 | `sensor … slim laden` | Wat de slimme sturing nu doet |
 | `sensor … geplande start / klaar / kosten` | De planning |
 | `sensor … kosten vandaag / deze maand / totaal` | Laadkosten |
@@ -187,6 +188,9 @@ Smart charging, grid connection insight, charging costs and app-style dashboard 
 - **Boost.** One button to charge at full power right away, until you unplug.
 - **Charging power.** It plans with what your charger can really deliver (your configured current, never above the maximum limit set in the Easee app) and what your car can take — set per car, or measured automatically after a few sessions. If today's departure time is too close, it plans for the same time tomorrow and says so in the card.
 - **Fixed kWh.** Even with a linked car you can use the `% / kWh` toggle in the planning card to charge a fixed number of kWh before departure instead of up to a battery level.
+- **Fixed hours.** The `manual_hours` number charges that many hours in the cheapest slots and never looks at the car's battery (0 = off).
+- **A car that stops is not necessarily full.** When the charger reports `completed`, Easee Smart only calls it *target reached* if the car itself reports its target level. A car that stops lower (charge timer, limit, sleep) is asked for a fresh battery level, woken at most three times in 35 minutes, and you get a notification with the likely causes when it still does not charge.
+- **Battery level found automatically.** A car without a linked battery level gets one searched for (its own device, the car's name, or the only car in Home Assistant), also when you open the car settings. Of two battery sensors the one that reported most recently is chosen.
 - **Equalizer values.** Grid power, current per phase (L1/L2/L3), voltage, load and headroom on your main fuse, plus imported/exported energy.
 - **Costs and reimbursement.** Costs per session, day and month based on the actual price at that moment. Optionally a reimbursement rate for company-car drivers, with a monthly CSV report for your employer.
 - **App-style cards.** The charger's light strip is the status light (white = standby, blue = connected, flowing green = charging, amber = waiting for a cheap moment, yellow = solar, red = error). One complete card plus separate cards for charger, charge mode, cars, planning, grid connection and costs. Light and dark theme.

@@ -6,7 +6,7 @@ import asyncio
 import csv
 import io
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from typing import Any
 
@@ -30,7 +30,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .cars import Car, cars_from_options
+from .cars import Car, cars_from_options, find_car_soc
 from .const import (
     ACTIVE_CAR_AUTO,
     CHARGER_KEYS,
@@ -93,6 +93,7 @@ from .const import (
     DOMAIN,
     EASEE_DOMAIN,
     EQUALIZER_KEYS,
+    FULL_MARGIN_PCT,
     MAX_STORED_SESSIONS,
     MIN_CHARGE_CURRENT,
     MIN_SECONDS_BETWEEN_CHANGES,
@@ -103,6 +104,8 @@ from .const import (
     MODES,
     NO_EQUALIZER,
     NO_PRICES_WAIT,
+    NUDGE_MAX_TRIES,
+    NUDGE_WINDOW_S,
     PHASE_ENTITY_KEYS,
     PHASE_MODE_1,
     PHASE_MODE_3,
@@ -114,6 +117,7 @@ from .const import (
     RESOLUTION_HOUR,
     SESSION_MODE_KEEP,
     SIGNAL_UPDATE,
+    SMART_CAR_STOPPED,
     SMART_CHARGING_BOOST,
     SMART_CHARGING_CHEAP,
     SMART_CHARGING_FALLBACK,
@@ -126,6 +130,7 @@ from .const import (
     SMART_TEST_FAILED,
     SMART_WAITING_CHEAP,
     SMART_WAITING_SOLAR,
+    SOC_REFRESH_MIN_S,
     SOLAR_START_DELAY_S,
     SOLAR_STOP_DELAY_S,
     SOLAR_TRUST,
@@ -134,6 +139,7 @@ from .const import (
     STORAGE_VERSION,
     TEST_CHARGE_SECONDS,
     TEST_CHARGE_TIMEOUT_S,
+    VERIFY_MARGIN_PCT,
     VERSION,
 )
 from .logic import (
@@ -221,6 +227,7 @@ class Settings:
     price_threshold: float | None = None
     boost: bool = False
     manual_kwh: bool = False  # charge a fixed number of kWh, also when a car with a battery level is linked
+    manual_hours: float = 0.0  # charge this many hours in the cheapest slots, never looking at the car (0 = off)
 
 
 @dataclass
@@ -303,6 +310,12 @@ class EaseeSmartManager:
         self._last_sent_at: datetime | None = None
         self._last_change_at: datetime | None = None
         self._stalled_since: datetime | None = None
+        self._auto_soc: dict[str, str] = {}
+        self._auto_soc_at: datetime | None = None
+        self._last_soc_refresh: datetime | None = None
+        self._verify_soc = False
+        self._nudge_log: list[datetime] = []
+        self._stalled_notified = False
         self._lock = asyncio.Lock()
         self._last_plugged: str | None = None
         self._last_car_refresh: datetime | None = None
@@ -415,7 +428,30 @@ class EaseeSmartManager:
     # ----------------------------------------------------------------- cars
     @property
     def cars(self) -> list[Car]:
-        return cars_from_options({**self.entry.data, **self.entry.options})
+        cars = cars_from_options({**self.entry.data, **self.entry.options})
+        # A car without a linked battery level gets the one that could be found automatically.
+        return [
+            replace(c, soc_entity=self._auto_soc[c.name]) if not c.soc_entity and self._auto_soc.get(c.name) else c
+            for c in cars
+        ]
+
+    def _resolve_auto_soc(self, now: datetime | None = None) -> None:
+        """Look for the battery level of every car that has none linked (at most every 10 minutes)."""
+        now = now or dt_util.now()
+        if self._auto_soc_at and (now - self._auto_soc_at).total_seconds() < SOC_REFRESH_MIN_S:
+            return
+        self._auto_soc_at = now
+        for car in cars_from_options({**self.entry.data, **self.entry.options}):
+            if car.soc_entity or car.name in self._auto_soc:
+                continue
+            try:
+                found = find_car_soc(self.hass, car.raw)
+            except Exception as err:  # noqa: BLE001 - detection is a convenience, never a reason to fail
+                _LOGGER.debug("Could not look for the battery level of %s: %s", car.name, err)
+                found = None
+            if found:
+                _LOGGER.info("Battery level of %s found automatically: %s", car.name, found)
+                self._auto_soc[car.name] = found
 
     @property
     def soc_entity(self) -> str | None:
@@ -500,6 +536,7 @@ class EaseeSmartManager:
     # ---------------------------------------------------------------- lifecycle
     async def async_setup(self) -> None:
         data = await self.store.async_load() or {}
+        self._resolve_auto_soc()
         settings = data.get("settings", {})
         self.settings = Settings(
             mode=settings.get("mode", MODE_NORMAL) if settings.get("mode") in MODES else MODE_NORMAL,
@@ -511,6 +548,7 @@ class EaseeSmartManager:
             price_threshold=settings.get("price_threshold"),
             boost=bool(settings.get("boost", False)),
             manual_kwh=bool(settings.get("manual_kwh", False)),
+            manual_hours=float(settings.get("manual_hours", 0.0) or 0.0),
         )
         sess = data.get("session", {})
         self.session = SessionTracker(
@@ -794,12 +832,20 @@ class EaseeSmartManager:
         """Energy still to deliver from the wall (battery energy / charging efficiency)."""
         car = self.active_car()
         soc = self.car_soc(car)
+        self._verify_soc = False
+        if self.settings.manual_hours > 0:
+            # Fixed charging time in the cheapest slots: never look at the car's battery.
+            delivered = self.snapshot.session_energy if self.snapshot.connected else 0.0
+            return round(max(0.0, self.settings.manual_hours * self._full_power_kw() - (delivered or 0.0)), 2)
         if car is not None and soc is not None and not self.settings.manual_kwh:
             battery = (self.car_target(car) - soc) / 100 * car.capacity
             # Cars report their SoC slowly (sometimes once an hour): count what went in since that report,
             # otherwise the plan keeps charging on an old percentage and overshoots the target.
             battery -= self._delivered_since_soc(car, soc) * self.efficiency
-            return round(max(0.0, battery) / self.efficiency, 2)
+            needed = round(max(0.0, battery) / self.efficiency, 2)
+            # "Done" by calculation while the car itself reports well below target: ask the car.
+            self._verify_soc = needed <= 0 and soc < self.car_target(car) - VERIFY_MARGIN_PCT
+            return needed
         delivered = self.snapshot.session_energy if self.snapshot.connected else 0.0
         return round(max(0.0, self.settings.target_energy - (delivered or 0.0)), 2)
 
@@ -1025,12 +1071,20 @@ class EaseeSmartManager:
             await self._async_restore_phases()
             return
 
-        # "completed" while we hold the charger at 0 A is our own pause, not a full battery.
+        self._resolve_auto_soc(now)
+        # "completed" while we hold the charger at 0 A is our own pause, not a full battery. Otherwise the
+        # CAR ended the session: that only means "full" when the car itself says so. A car that stops at 85 %
+        # (timer, limit, sleep) is not full, and a calculation is not a measurement.
         held_by_us = self._controlling and (self._last_sent or 0) == 0
+        car_stopped = False
         if snap.status == "completed" and not self.settings.boost and not held_by_us:
-            snap.smart_state = SMART_TARGET_REACHED
-            snap.target_current = None
-            return
+            full = self._car_is_full(now)
+            if full is False or self._fixed_charge():
+                car_stopped = True
+            else:
+                snap.smart_state = SMART_TARGET_REACHED
+                snap.target_current = None
+                return
 
         want = 0
         want_smart = 0
@@ -1045,6 +1099,8 @@ class EaseeSmartManager:
                 if needed <= 0:
                     snap.plan = None
                     state = SMART_TARGET_REACHED
+                    if self._verify_soc:
+                        self.hass.async_create_task(self._async_ask_car(now))
                 elif not snap.prices:
                     # No day-ahead prices: charge now (default, the car is never left empty) or wait.
                     if self._opt(CONF_NO_PRICES) == NO_PRICES_WAIT:
@@ -1076,6 +1132,8 @@ class EaseeSmartManager:
             want = max(want_smart, want_solar)
 
         want, state = self._test_charge(snap, now, want, state)
+        if car_stopped and state in (SMART_IDLE, SMART_WAITING_CHEAP, SMART_WAITING_SOLAR, SMART_TARGET_REACHED):
+            state = SMART_CAR_STOPPED
 
         # Solar on little sun → 1 phase; anything that needs full power (boost, cheap hours) → 3.
         solar_only = mode in (MODE_SOLAR, MODE_SOLAR_SMART) and not self.settings.boost and want_smart == 0
@@ -1437,6 +1495,33 @@ class EaseeSmartManager:
         phases = 1 if self.phase_switching else self.phases
         return round(power_for_amps(self.min_current, phases, self.voltage) + self.solar_buffer_kw, 2)
 
+    def _full_power_kw(self) -> float:
+        return power_for_amps(self.max_current, self.phases, self.voltage)
+
+    def _fixed_charge(self) -> bool:
+        """Charging a fixed number of kWh or hours: the car's battery is never consulted."""
+        return self.settings.manual_kwh or self.settings.manual_hours > 0
+
+    def _car_is_full(self, now: datetime) -> bool | None:
+        """Does the car itself say it is full? None when no battery level is known."""
+        car = self.active_car()
+        soc = self.car_soc(car)
+        if car is None or soc is None:
+            return None
+        if soc >= self.car_target(car) - FULL_MARGIN_PCT:
+            return True
+        # Below target: the reading may be old, so ask the car for a fresh one (the next pass decides).
+        self.hass.async_create_task(self._async_ask_car(now))
+        return False
+
+    async def _async_ask_car(self, now: datetime) -> None:
+        """Ask the car for a fresh battery level, at most every 10 minutes."""
+        if self._last_soc_refresh and (now - self._last_soc_refresh).total_seconds() < SOC_REFRESH_MIN_S:
+            return
+        self._last_soc_refresh = now
+        if await self.async_refresh_car():
+            _LOGGER.debug("Asked the car for a fresh battery level")
+
     def _test_charge(self, snap: Snapshot, now: datetime, want: int, state: str) -> tuple[int, str]:
         """Charge a few seconds at the start of a session to check the plug and the car.
 
@@ -1535,21 +1620,56 @@ class EaseeSmartManager:
             self._last_sent_at = now
 
     async def _async_nudge(self, want: int, now: datetime) -> None:
-        """Wake the car if we want charging but nothing flows (some cars sleep)."""
+        """Wake the car if we want charging but nothing flows (some cars sleep); give up and tell the user."""
         snap = self.snapshot
+        flowing = snap.status == "charging" or (snap.power_kw or 0) >= 0.5
+        if flowing or want <= 0 or not snap.connected:
+            self._stalled_since = None
+            if flowing:
+                self._nudge_log = []
+                if self._stalled_notified:
+                    self._stalled_notified = False
+                    persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_stalled_{self.entry.entry_id}")
+            return
         if not self._opt(CONF_NUDGE, True):
             return
-        if want > 0 and snap.status in ("awaiting_start", "ready_to_charge") and (snap.power_kw or 0) < 0.2:
+        if snap.status in ("awaiting_start", "ready_to_charge", "completed") and (snap.power_kw or 0) < 0.2:
             self._stalled_since = self._stalled_since or now
-            if (now - self._stalled_since).total_seconds() > 180:
-                self._stalled_since = now
-                try:
-                    await self.async_charger_command("resume")
-                    await self.async_force_car_start()
-                except Exception as err:  # noqa: BLE001 - a cloud hiccup must not stop the control pass
-                    _LOGGER.debug("Could not nudge the charger: %s", err)
-        else:
-            self._stalled_since = None
+            if (now - self._stalled_since).total_seconds() <= 180:
+                return
+            self._stalled_since = now
+            self._nudge_log = [t for t in self._nudge_log if (now - t).total_seconds() < NUDGE_WINDOW_S]
+            if len(self._nudge_log) >= NUDGE_MAX_TRIES:
+                self._notify_stalled()
+                return
+            self._nudge_log.append(now)
+            await self._async_ask_car(now)
+            try:
+                await self.async_charger_command("resume")
+                await self.async_force_car_start()
+            except Exception as err:  # noqa: BLE001 - a cloud hiccup must not stop the control pass
+                _LOGGER.debug("Could not nudge the charger: %s", err)
+
+    def _notify_stalled(self) -> None:
+        """Charging was wanted, the car was woken a few times, and still no current: say why that may be."""
+        if self._stalled_notified:
+            return
+        self._stalled_notified = True
+        car = self.active_car()
+        soc = self.car_soc(car)
+        target = self.car_target(car)
+        level = f"{car.name} reports {soc:.0f}% (target {target}%). " if car is not None and soc is not None else ""
+        persistent_notification.async_create(
+            self.hass,
+            (
+                f"Charging is wanted but no current flows (charger status: {self.snapshot.status}). {level}"
+                f"The car was woken {NUDGE_MAX_TRIES} times. Possible causes: the car is actually full, a charge "
+                "limit or charge timer in the car, or the car's own cloud refuses the start command (for example "
+                "a Kia/Hyundai subscription error). Unplugging and plugging in again usually helps."
+            ),
+            title="Easee Smart Charging: the car does not charge",
+            notification_id=f"{DOMAIN}_stalled_{self.entry.entry_id}",
+        )
 
     # ------------------------------------------------------------- car actions
     async def _async_action(self, entity_id: str | None) -> bool:
@@ -1771,6 +1891,7 @@ class EaseeSmartManager:
             "active_car_setting": self.settings.active_car,
             "boost": self.settings.boost,
             "manual_kwh": self.settings.manual_kwh,
+            "manual_hours": self.settings.manual_hours,
             "smart_state": snap.smart_state,
             "currency": self.hass.config.currency,
             "language": self._opt(CONF_LANGUAGE) or "auto",

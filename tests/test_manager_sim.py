@@ -1065,3 +1065,131 @@ def test_vrm_sync_sends_the_plan(tmp_path):
         assert all(ev == 0 for _t, ev in m.vrm.sent.values())
         CLOCK["now"] = datetime(2026, 11, 3, 20, 0, tzinfo=TZ)
     asyncio.run(run())
+
+
+def _niro(extra=None):
+    car = {"name": "e-Niro", "soc": "sensor.niro_soc", "capacity": 64, "plug": "binary_sensor.niro_plug", "target": 100,
+           "start_entity": "button.niro_start", "refresh_entity": "button.niro_refresh"}
+    car.update(extra or {})
+    return [car]
+
+
+def _connected(hass, status, soc, power=0):
+    setstate(hass, "sensor.c_status", status)
+    setstate(hass, "sensor.c_session_energy", 22.0)
+    setstate(hass, "sensor.c_power", power)
+    setstate(hass, "sensor.c_lifetime_energy", 1000)
+    setstate(hass, "sensor.niro_soc", soc)
+    setstate(hass, "binary_sensor.niro_plug", "on")
+
+
+def test_completed_is_only_full_when_the_car_says_so(tmp_path):
+    async def run():
+        hass, m = make(tmp_path, equalizer=False, extra={"cars": _niro()})
+        await m.async_setup()
+        prices(hass, m)
+        await m.async_set_setting("mode", "smart")
+        # the car ended the session at 85 %: not full, it is asked for a fresh level and the state says so
+        _connected(hass, "completed", 85)
+        m._recompute()
+        await m._async_control()
+        await asyncio.sleep(0)
+        assert m.snapshot.smart_state == "car_stopped"
+        assert ("button", "press", {"entity_id": "button.niro_refresh"}) in hass.services.calls
+        # the car reports it is full: that is the real "target reached"
+        _connected(hass, "completed", 100)
+        m._recompute()
+        await m._async_control()
+        assert m.snapshot.smart_state == "target_reached"
+        # a car without a battery level keeps the old behaviour
+        _connected(hass, "completed", "unavailable")
+        m._recompute()
+        await m._async_control()
+        assert m.snapshot.smart_state == "target_reached"
+    asyncio.run(run())
+
+
+def test_fixed_hours_never_look_at_the_car(tmp_path):
+    async def run():
+        hass, m = make(tmp_path, equalizer=False, extra={"cars": _niro()})
+        await m.async_setup()
+        prices(hass, m)
+        _connected(hass, "ready_to_charge", 100)
+        await m.async_set_setting("mode", "smart")
+        m._recompute()
+        assert m.snapshot.energy_needed == 0.0  # the car is full by its own battery level
+        await m.async_set_setting("manual_hours", 2.0)
+        # 2 h at 3 x 16 A is about 22 kWh, minus what this session already delivered (22 kWh in the fake session)
+        m.snapshot.session_energy = 5.0
+        assert m._energy_needed() == round(2.0 * m._full_power_kw() - 5.0, 2)
+        assert m.card_payload()["manual_hours"] == 2.0
+        _connected(hass, "completed", 100)
+        m.snapshot.session_energy = 5.0
+        m._recompute()
+        await m._async_control()
+        assert m.snapshot.smart_state != "target_reached"
+    asyncio.run(run())
+
+
+def test_stalled_charging_wakes_three_times_then_tells_the_user(tmp_path):
+    async def run():
+        hass, m = make(tmp_path, equalizer=False, extra={"cars": _niro()})
+        await m.async_setup()
+        setstate(hass, "sensor.c_status", "ready_to_charge")
+        setstate(hass, "sensor.c_power", 0)
+        setstate(hass, "sensor.niro_soc", 60)
+        m.snapshot.connected = True
+        m.snapshot.status = "ready_to_charge"
+        m.snapshot.power_kw = 0
+        start = CLOCK["now"]
+        for minute in range(0, 31, 4):
+            CLOCK["now"] = start + timedelta(minutes=minute)
+            await m._async_nudge(16, CLOCK["now"])
+        starts = [c for c in hass.services.calls if c == ("button", "press", {"entity_id": "button.niro_start"})]
+        assert len(starts) == 3
+        assert "easee_smart_stalled_E1" in NOTES
+        # current flows again: the notification disappears and the counter starts over
+        m.snapshot.status, m.snapshot.power_kw = "charging", 10.5
+        await m._async_nudge(16, CLOCK["now"] + timedelta(minutes=1))
+        assert "easee_smart_stalled_E1" not in NOTES and m._nudge_log == []
+        CLOCK["now"] = datetime(2026, 11, 3, 20, 0, tzinfo=TZ)
+    asyncio.run(run())
+
+
+def test_battery_level_is_found_automatically(tmp_path):
+    install_stubs()
+    sys.modules.pop("easee_smart.cars", None)
+    cars = importlib.import_module("easee_smart.cars")
+    fresh, old = datetime.now(UTC), datetime.now(UTC) - timedelta(hours=9)
+
+    def e(eid, dc=None, name=None, unit=None, device="car1"):
+        return types.SimpleNamespace(entity_id=eid, domain=eid.split(".")[0], disabled_by=None, device_id=device,
+                                     original_device_class=dc, device_class=None, original_name=name,
+                                     translation_key=None, unit_of_measurement=unit)
+
+    entries = [e("sensor.e_niro_state_of_charge", "battery", unit="%"), e("sensor.buiten_e_niro_ev_battery_level", "battery", unit="%"),
+               e("binary_sensor.e_niro_ev_plugged_in", "plug")]
+    hass = types.SimpleNamespace(states=States())
+    for x in entries:
+        setstate(hass, x.entity_id, "50", device_class=x.original_device_class, unit_of_measurement=x.unit_of_measurement)
+    hass.states["sensor.e_niro_state_of_charge"].last_updated = old
+    hass.states["sensor.buiten_e_niro_ev_battery_level"].last_updated = fresh
+    er_mod = sys.modules["homeassistant.helpers.entity_registry"]
+    er_mod.async_entries_for_device = lambda reg, dev: entries
+    sys.modules["homeassistant.helpers.device_registry"].async_get = lambda h: types.SimpleNamespace(
+        async_get=lambda i: types.SimpleNamespace(name="Kia e-Niro", name_by_user=None, model="e-Niro"))
+    # two battery levels on the car: the one that reported recently wins over the one that is hours old
+    assert cars.detect_car_entities(hass, "car1")["soc"] == "sensor.buiten_e_niro_ev_battery_level"
+    # car with a device but no battery level yet: found through the device
+    assert cars.find_car_soc(hass, {"name": "e-Niro", "device_id": "car1"}) == "sensor.buiten_e_niro_ev_battery_level"
+    filled = cars.fill_missing_car_entities(hass, {"name": "e-Niro", "device_id": "car1", "plug": "binary_sensor.mine"})
+    assert filled["soc"] == "sensor.buiten_e_niro_ev_battery_level" and filled["plug"] == "binary_sensor.mine"
+    # no device at all: found by the name of the car among all entities
+    reg = types.SimpleNamespace(entities={x.entity_id: x for x in entries})
+    er_mod.async_get = lambda h: reg
+    assert cars.find_car_soc(hass, {"name": "Kia e-Niro"}) == "sensor.buiten_e_niro_ev_battery_level"
+    # a name that matches nothing: the one and only car-like device in Home Assistant is taken
+    assert cars.find_car_soc(hass, {"name": "Tesla Model 3"}) == "sensor.buiten_e_niro_ev_battery_level"
+    # nothing car-like at all: nothing is guessed
+    reg.entities = {}
+    assert cars.find_car_soc(hass, {"name": "Tesla Model 3"}) is None

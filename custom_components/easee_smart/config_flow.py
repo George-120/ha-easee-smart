@@ -38,6 +38,7 @@ from .cars import (
     MAX_CARS,
     cars_from_options,
     detect_car_entities,
+    fill_missing_car_entities,
     suggest_car_devices,
 )
 from .cars import (
@@ -811,7 +812,9 @@ class EaseeSmartOptionsFlow(OptionsFlow):
         cars = self._cars()
         if user_input is not None:
             self._car_index = int(user_input["car"])
-            self._car = cars[self._car_index]
+            # Whatever is still empty (battery level, plug, start button …) is searched for again, so the
+            # form opens pre-filled with what Home Assistant can find.
+            self._car = fill_missing_car_entities(self.hass, cars[self._car_index])
             return await self.async_step_car_details()
         options = [selector.SelectOptionDict(value=str(i), label=c.get(F_NAME) or f"Auto {i + 1}") for i, c in enumerate(cars)]
         return self.async_show_form(

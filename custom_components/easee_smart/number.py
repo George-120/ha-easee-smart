@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.const import PERCENTAGE, UnitOfEnergy
+from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -18,7 +18,11 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     manager = entry.runtime_data
-    entities: list[NumberEntity] = [TargetEnergy(manager, "target_energy"), PriceThreshold(manager, "price_threshold")]
+    entities: list[NumberEntity] = [
+        TargetEnergy(manager, "target_energy"),
+        ManualHours(manager, "manual_hours"),
+        PriceThreshold(manager, "price_threshold"),
+    ]
     if manager.cars:
         entities.append(TargetSoc(manager, "target_soc"))
     async_add_entities(entities)
@@ -39,6 +43,23 @@ class TargetEnergy(EaseeSmartEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         await self.manager.async_set_setting("target_energy", float(value))
+
+
+class ManualHours(EaseeSmartEntity, NumberEntity):
+    """Charge this many hours in the cheapest slots, without looking at the car's battery (0 = off)."""
+
+    _attr_native_min_value = 0
+    _attr_native_max_value = 24
+    _attr_native_step = 0.25
+    _attr_native_unit_of_measurement = UnitOfTime.HOURS
+    _attr_mode = NumberMode.BOX
+
+    @property
+    def native_value(self) -> float:
+        return self.manager.settings.manual_hours
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.manager.async_set_setting("manual_hours", round(float(value), 2))
 
 
 class TargetSoc(EaseeSmartEntity, NumberEntity):
